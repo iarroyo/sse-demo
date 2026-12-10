@@ -1,6 +1,6 @@
 package com.demo.sse.config;
 
-import com.demo.sse.model.User;
+import com.demo.sse.security.AuthenticatedUser;
 import com.demo.sse.service.LibraryService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
@@ -24,7 +24,7 @@ public class SecurityConfig {
     private final ObjectMapper objectMapper;
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http, LibraryService libraryService) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
                 .csrf(csrf -> csrf.disable())
                 .cors(cors -> {})
@@ -37,15 +37,10 @@ public class SecurityConfig {
                         .usernameParameter("username")
                         .passwordParameter("password")
                         .successHandler((request, response, authentication) -> {
-                            String username = authentication.getName();
-                            User user = libraryService.findUserByUsername(username).orElseThrow();
+                            AuthenticatedUser user = (AuthenticatedUser) authentication.getPrincipal();
                             response.setStatus(HttpServletResponse.SC_OK);
                             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            objectMapper.writeValue(response.getWriter(), Map.of(
-                                    "id", user.getId(),
-                                    "username", user.getUsername(),
-                                    "displayName", user.getDisplayName()
-                            ));
+                            objectMapper.writeValue(response.getWriter(), user.toResponse());
                         })
                         .failureHandler((request, response, exception) -> {
                             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
@@ -67,11 +62,7 @@ public class SecurityConfig {
     @Bean
     public UserDetailsService userDetailsService(LibraryService libraryService) {
         return username -> libraryService.findUserByUsername(username)
-                .map(user -> org.springframework.security.core.userdetails.User
-                        .withUsername(user.getUsername())
-                        .password("{noop}" + user.getPassword())
-                        .roles("USER")
-                        .build())
+                .map(AuthenticatedUser::new)
                 .orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
     }
 }

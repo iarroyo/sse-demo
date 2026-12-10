@@ -21,31 +21,39 @@ public class SseEmitterService {
 
     private final ObjectMapper objectMapper;
 
-    // userId -> list of active emitters (multiple devices/browsers per user)
-    private final Map<String, CopyOnWriteArrayList<SseEmitter>> emitters = new ConcurrentHashMap<>();
+    private record EmitterSession(
+            String emitterId,
+            String userId,
+            SseEmitter emitter,
+            Set<Topic> topics
+    ) {}
 
-    // emitterId -> emitter (for subscription lookup during publish)
-    private final Map<String, SseEmitter> emittersById = new ConcurrentHashMap<>();
+    // userId -> active sessions (multiple devices/browsers per user)
+    private final Map<String, CopyOnWriteArrayList<EmitterSession>> sessionsByUser = new ConcurrentHashMap<>();
 
-    // emitter -> emitterId (reverse lookup for cleanup)
-    private final Map<SseEmitter, String> emitterIdByEmitter = new ConcurrentHashMap<>();
-
-    // emitterId -> subscribed topics
-    private final Map<String, Set<Topic>> emitterTopics = new ConcurrentHashMap<>();
+    // emitterId -> session (for O(1) ownership & subscription lookup)
+    private final Map<String, EmitterSession> sessionsById = new ConcurrentHashMap<>();
 
     public SseEmitter createEmitter(String userId) {
         String emitterId = UUID.randomUUID().toString();
         SseEmitter emitter = new SseEmitter(Long.MAX_VALUE);
+        EmitterSession session = new EmitterSession(
+                emitterId,
+                userId,
+                emitter,
+                ConcurrentHashMap.newKeySet()
+        );
 
-        emitters.computeIfAbsent(userId, k -> new CopyOnWriteArrayList<>()).add(emitter);
-        emittersById.put(emitterId, emitter);
-        emitterIdByEmitter.put(emitter, emitterId);
-        emitterTopics.put(emitterId, ConcurrentHashMap.newKeySet());
+        // compute() runs atomically per key, so a concurrent cleanupSession can't drop the list
+        // between "get or create" and "add" and orphan this session
+        sessionsByUser.compute(userId, (k, list) -> {
+            if (list == null) list = new CopyOnWriteArrayList<>();
+            list.add(session);
+            return list;
+        });
+        sessionsById.put(emitterId, session);
 
-        Runnable cleanup = () -> {
-            removeEmitter(userId, emitter);
-            cleanupEmitter(emitterId);
-        };
+        Runnable cleanup = () -> cleanupSession(session);
         emitter.onCompletion(cleanup);
         emitter.onTimeout(cleanup);
         emitter.onError(e -> cleanup.run());
@@ -58,60 +66,92 @@ public class SseEmitterService {
                             Map.of("type", "emitter:id", "emitterId", emitterId))));
         } catch (IOException e) {
             log.warn("Failed to send emitter:id for emitterId={}", emitterId);
+            cleanupSession(session);
+            // Close the response instead of handing back an emitter that is no longer tracked
+            emitter.completeWithError(e);
         }
 
         log.debug("SSE emitter created for user={}, emitterId={}", userId, emitterId);
         return emitter;
     }
 
-    public void addSubscription(String emitterId, Topic topic) {
-        Set<Topic> topics = emitterTopics.get(emitterId);
-        if (topics == null) {
-            log.warn("addSubscription: unknown emitterId={}", emitterId);
-            return;
+    /**
+     * Adds a topic subscription only if the emitterId exists and belongs to userId.
+     *
+     * @return true if the subscription was applied, false if emitterId is unknown or owned by another user
+     */
+    public boolean addSubscription(String userId, String emitterId, Topic topic) {
+        EmitterSession session = getOwnedSession(userId, emitterId, "addSubscription");
+        if (session == null) {
+            return false;
         }
-        topics.add(topic);
-        log.debug("Subscription added: emitterId={}, topic={}", emitterId, topic);
+        session.topics().add(topic);
+        log.debug("Subscription added: user={}, emitterId={}, topic={}", userId, emitterId, topic);
+        return true;
     }
 
-    public void removeSubscription(String emitterId, Topic topic) {
-        Set<Topic> topics = emitterTopics.get(emitterId);
-        if (topics == null) {
-            log.warn("removeSubscription: unknown emitterId={}", emitterId);
-            return;
+    /**
+     * Removes a topic subscription only if the emitterId exists and belongs to userId.
+     *
+     * @return true if the unsubscription was applied, false if emitterId is unknown or owned by another user
+     */
+    public boolean removeSubscription(String userId, String emitterId, Topic topic) {
+        EmitterSession session = getOwnedSession(userId, emitterId, "removeSubscription");
+        if (session == null) {
+            return false;
         }
-        topics.remove(topic);
-        log.debug("Subscription removed: emitterId={}, topic={}", emitterId, topic);
+        session.topics().remove(topic);
+        log.debug("Subscription removed: user={}, emitterId={}, topic={}", userId, emitterId, topic);
+        return true;
+    }
+
+    private EmitterSession getOwnedSession(String userId, String emitterId, String operation) {
+        if (userId == null || emitterId == null) {
+            log.warn("{}: null userId or emitterId", operation);
+            return null;
+        }
+        EmitterSession session = sessionsById.get(emitterId);
+        if (session == null) {
+            log.warn("{}: unknown emitterId={} for user={}", operation, emitterId, userId);
+            return null;
+        }
+        if (!session.userId().equals(userId)) {
+            log.warn("{}: emitterId={} does not belong to user={}", operation, emitterId, userId);
+            return null;
+        }
+        return session;
     }
 
     public void publish(String userId, Topic topic, Object payload) {
-        List<SseEmitter> userEmitters = emitters.getOrDefault(userId, new CopyOnWriteArrayList<>());
-        if (userEmitters.isEmpty()) return;
+        List<EmitterSession> userSessions = sessionsByUser.get(userId);
+        if (userSessions == null || userSessions.isEmpty()) return;
 
         SseMessage message = new SseMessage(topic, payload);
-        List<SseEmitter> dead = new ArrayList<>();
+        String serialized;
+        try {
+            serialized = objectMapper.writeValueAsString(message);
+        } catch (IOException e) {
+            log.error("Failed to serialize SSE message for topic={}", topic, e);
+            return;
+        }
 
-        for (SseEmitter emitter : userEmitters) {
-            String emitterId = emitterIdByEmitter.get(emitter);
-            Set<Topic> subscribedTopics = emitterId != null
-                    ? emitterTopics.getOrDefault(emitterId, Set.of())
-                    : Set.of();
-
-            if (!subscribedTopics.contains(topic)) {
-                log.debug("Skipping publish: emitterId={} not subscribed to topic={}", emitterId, topic);
+        List<EmitterSession> dead = new ArrayList<>();
+        for (EmitterSession session : userSessions) {
+            if (!session.topics().contains(topic)) {
+                log.debug("Skipping publish: emitterId={} not subscribed to topic={}", session.emitterId(), topic);
                 continue;
             }
 
             try {
-                emitter.send(SseEmitter.event()
+                session.emitter().send(SseEmitter.event()
                         .name("message")
-                        .data(objectMapper.writeValueAsString(message)));
+                        .data(serialized));
             } catch (IOException e) {
-                log.debug("Dead emitter for user={}, removing", userId);
-                dead.add(emitter);
+                log.debug("Dead emitter for user={}, emitterId={}, removing", userId, session.emitterId());
+                dead.add(session);
             }
         }
-        dead.forEach(e -> removeEmitter(userId, e));
+        dead.forEach(this::cleanupSession);
     }
 
     public void publishToUsers(Iterable<String> userIds, Topic topic, Object payload) {
@@ -120,42 +160,40 @@ public class SseEmitterService {
         }
     }
 
-    private void removeEmitter(String userId, SseEmitter emitter) {
-        List<SseEmitter> list = emitters.get(userId);
-        if (list != null) {
-            list.remove(emitter);
-            if (list.isEmpty()) {
-                emitters.remove(userId);
-                log.debug("All emitters removed for user={}", userId);
-            }
+    private void cleanupSession(EmitterSession session) {
+        // Remove from sessionsById first so duplicate callbacks (onError + onCompletion) are idempotent
+        if (sessionsById.remove(session.emitterId(), session)) {
+            // computeIfPresent is atomic with createEmitter's compute(): the empty-check and the
+            // removal can't interleave with a reconnect adding a new session to the same list
+            sessionsByUser.computeIfPresent(session.userId(), (k, list) -> {
+                list.remove(session);
+                if (list.isEmpty()) {
+                    log.debug("All emitters removed for user={}", session.userId());
+                    return null;
+                }
+                return list;
+            });
+            log.debug("Emitter cleaned up: user={}, emitterId={}", session.userId(), session.emitterId());
         }
-    }
-
-    private void cleanupEmitter(String emitterId) {
-        SseEmitter emitter = emittersById.remove(emitterId);
-        if (emitter != null) {
-            emitterIdByEmitter.remove(emitter);
-        }
-        emitterTopics.remove(emitterId);
-        log.debug("Emitter cleaned up: emitterId={}", emitterId);
     }
 
     @Scheduled(fixedDelay = 25_000)
     public void sendHeartbeat() {
-        emitters.forEach((userId, list) -> {
-            List<SseEmitter> dead = new ArrayList<>();
-            for (SseEmitter emitter : list) {
+        sessionsByUser.forEach((userId, list) -> {
+            List<EmitterSession> dead = new ArrayList<>();
+            for (EmitterSession session : list) {
                 try {
-                    emitter.send(SseEmitter.event().comment("heartbeat"));
+                    session.emitter().send(SseEmitter.event().comment("heartbeat"));
                 } catch (IOException e) {
-                    dead.add(emitter);
+                    dead.add(session);
                 }
             }
-            dead.forEach(e -> removeEmitter(userId, e));
+            dead.forEach(this::cleanupSession);
         });
     }
 
     public int getConnectedUserCount() {
-        return emitters.size();
+        return sessionsByUser.size();
     }
 }
+
