@@ -1,0 +1,365 @@
+openapi: 3.0.3
+info:
+  title: SSE Demo API
+  version: 0.0.1
+  description: |
+    REST API for the shared document library and its Server-Sent Events stream.
+
+    Every endpoint requires an authenticated session cookie. Login and logout
+    (`POST /api/auth/login`, `POST /api/auth/logout`) are handled by Spring
+    Security's form login filter, so they are not part of this spec.
+
+tags:
+  - name: Auth
+    description: The signed-in user
+  - name: Library
+    description: Users, folders and documents
+  - name: Sse
+    description: Server-Sent Events stream and its topic subscriptions
+
+paths:
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get the signed-in user
+      responses:
+        '200':
+          description: The signed-in user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/library/users:
+    get:
+      tags: [Library]
+      operationId: listUsers
+      summary: List every user except the signed-in one (for the share dialog)
+      responses:
+        '200':
+          description: Other users
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+
+  /api/library/folders:
+    get:
+      tags: [Library]
+      operationId: listFolders
+      summary: List folders the signed-in user owns or has been shared
+      responses:
+        '200':
+          description: Folders visible to the user
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Folder'
+    post:
+      tags: [Library]
+      operationId: createFolder
+      summary: Create a folder owned by the signed-in user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFolderRequest'
+      responses:
+        '200':
+          description: The created folder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Folder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/library/folders/{folderId}/share:
+    post:
+      tags: [Library]
+      operationId: shareFolder
+      summary: Share a folder with another user (owner only)
+      parameters:
+        - $ref: '#/components/parameters/FolderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareFolderRequest'
+      responses:
+        '200':
+          description: The updated folder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Folder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/library/folders/{folderId}/documents:
+    get:
+      tags: [Library]
+      operationId: listDocuments
+      summary: List documents in a folder, newest first (members only)
+      parameters:
+        - $ref: '#/components/parameters/FolderId'
+      responses:
+        '200':
+          description: Documents in the folder
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Document'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Library]
+      operationId: createDocument
+      summary: Create a document in a folder (members only)
+      parameters:
+        - $ref: '#/components/parameters/FolderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDocumentRequest'
+      responses:
+        '200':
+          description: The created document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/library/documents/{documentId}:
+    delete:
+      tags: [Library]
+      operationId: deleteDocument
+      summary: Delete a document (folder members only)
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Deleted
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/sse/connect:
+    get:
+      tags: [Sse]
+      operationId: connect
+      summary: Open the signed-in user's SSE stream
+      description: |
+        The first event carries `{"type": "emitter:id", "emitterId": "..."}`.
+        Send that id in the `X-Emitter-Id` header to manage this stream's
+        topic subscriptions. Later events are `SseMessage` objects.
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/SseEmitter'
+        '401':
+          description: Not signed in
+
+  /api/sse/subscriptions:
+    post:
+      tags: [Sse]
+      operationId: subscribe
+      summary: Subscribe one of the caller's own streams to a topic
+      parameters:
+        - $ref: '#/components/parameters/EmitterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Topic'
+      responses:
+        '204':
+          description: Subscribed
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown emitter id, or one owned by another user
+    delete:
+      tags: [Sse]
+      operationId: unsubscribe
+      summary: Unsubscribe one of the caller's own streams from a topic
+      parameters:
+        - $ref: '#/components/parameters/EmitterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Topic'
+      responses:
+        '204':
+          description: Unsubscribed
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown emitter id, or one owned by another user
+
+components:
+  parameters:
+    FolderId:
+      name: folderId
+      in: path
+      required: true
+      schema:
+        type: string
+    EmitterId:
+      name: X-Emitter-Id
+      in: header
+      required: true
+      description: Id from the stream's first `emitter:id` event
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Not signed in
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: The user may not access this resource
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found
+
+  schemas:
+    User:
+      type: object
+      required: [id, username, displayName]
+      properties:
+        id:
+          type: string
+        username:
+          type: string
+        displayName:
+          type: string
+
+    Folder:
+      type: object
+      required: [id, name, ownerId, sharedWithUserIds]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        ownerId:
+          type: string
+        sharedWithUserIds:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+
+    Document:
+      type: object
+      required: [id, name, folderId, createdByUserId, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        folderId:
+          type: string
+        createdByUserId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateFolderRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+
+    CreateDocumentRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+
+    ShareFolderRequest:
+      type: object
+      required: [userId]
+      properties:
+        userId:
+          type: string
+
+    Topic:
+      type: object
+      required: [eventName]
+      properties:
+        eventName:
+          type: string
+          description: Kind of event stream, e.g. "folder" or "notifications"
+        resourceId:
+          type: string
+          nullable: true
+          description: Resource the stream is about, e.g. a folder id
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    # Mapped to Spring's SseEmitter through schemaMappings in build.gradle;
+    # no model class is generated for it.
+    SseEmitter:
+      type: string

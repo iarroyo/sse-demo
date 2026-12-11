@@ -31,6 +31,28 @@ RealtimeSseService     RealtimeSseService
           - Heartbeat every 25 s keeps timeout from firing
 ```
 
+## REST API (OpenAPI)
+
+The backend API is defined contract-first in
+[`backend/src/main/resources/openapi/sse-demo.yaml`](backend/src/main/resources/openapi/sse-demo.yaml).
+Before every compile, the OpenAPI Generator Gradle plugin regenerates the API
+layer from it into `backend/src/main/java/com/demo/sse/gen` (committed, do not
+edit by hand):
+
+- `gen/api/AuthApi`, `LibraryApi`, `SseApi`: interfaces with the Spring MVC mappings, one per tag
+- `gen/api/*ApiController`: the `@Controller` classes, which forward every call to a delegate
+- `gen/api/*ApiDelegate`: interfaces with the methods to implement
+- `gen/model/*Dto`: request and response models
+
+The hand-written code implements the delegates in `com.demo.sse.delegate`
+(`AuthApiDelegateImpl`, `LibraryApiDelegateImpl`, `SseApiDelegateImpl`).
+`com.demo.sse.web.ApiExceptionHandler` turns service exceptions into the error
+responses declared in the spec. To change an endpoint, edit the spec first, then
+update the delegate.
+
+Login and logout are handled by Spring Security's form login filter, so they are
+not in the spec.
+
 ## Topics
 
 A topic is a JSON object with two properties:

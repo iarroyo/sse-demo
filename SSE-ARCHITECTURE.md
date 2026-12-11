@@ -473,11 +473,13 @@ Every SSE event uses the event name `message`, and its data is:
 
 For `notifications`, `resourceId` is `null`.
 
-### `SseSubscriptionController`
+### Subscription endpoints (`SseApi`)
 
-Exposes two endpoints for managing server-side topic subscriptions. Both require
-authentication and the `X-Emitter-Id` header identifying the SSE connection. A missing or
-blank `eventName` returns 400.
+Two endpoints manage server-side topic subscriptions. They are declared in the OpenAPI spec
+(`backend/src/main/resources/openapi/sse-demo.yaml`) and implemented in `SseApiDelegateImpl`.
+Both require authentication and the `X-Emitter-Id` header identifying the SSE connection.
+A missing or blank `eventName` returns 400. An emitter ID that is unknown or belongs to
+another user returns 404, so a user can only change subscriptions on their own streams.
 
 | Method | Path | Body | Effect |
 |--------|------|------|--------|

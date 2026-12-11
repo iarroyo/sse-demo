@@ -2,6 +2,7 @@ package com.demo.sse.config;
 
 import com.demo.sse.security.AuthenticatedUser;
 import com.demo.sse.service.LibraryService;
+import com.demo.sse.web.ApiMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -40,7 +41,7 @@ public class SecurityConfig {
                             AuthenticatedUser user = (AuthenticatedUser) authentication.getPrincipal();
                             response.setStatus(HttpServletResponse.SC_OK);
                             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            objectMapper.writeValue(response.getWriter(), user.toResponse());
+                            objectMapper.writeValue(response.getWriter(), ApiMapper.toDto(user));
                         })
                         .failureHandler((request, response, exception) -> {
                             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
