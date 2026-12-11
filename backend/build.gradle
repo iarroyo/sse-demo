@@ -2,6 +2,7 @@ plugins {
     id 'java'
     id 'org.springframework.boot' version '3.4.1'
     id 'io.spring.dependency-management' version '1.1.7'
+    id 'org.openapi.generator' version '7.28.0'
 }
 
 group = 'com.demo'
@@ -32,6 +33,49 @@ dependencies {
     annotationProcessor 'org.projectlombok:lombok'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.springframework.security:spring-security-test'
+}
+
+// ---- OpenAPI: generate Api interfaces, Controllers, Delegates and DTOs from the spec ----
+// The generator writes to build/openapi; syncOpenApiSources then copies only the
+// com.demo.sse.gen packages into src/main/java, where they are committed. Both run
+// before every compile, so the code always matches the spec, and Sync deletes
+// files for operations or models removed from it.
+def openApiOutputDir = layout.buildDirectory.dir('openapi')
+
+openApiGenerate {
+    generatorName = 'spring'
+    library = 'spring-boot'
+    inputSpec = file('src/main/resources/openapi/sse-demo.yaml').path
+    outputDir = openApiOutputDir.get().asFile.path
+    apiPackage = 'com.demo.sse.gen.api'
+    modelPackage = 'com.demo.sse.gen.model'
+    modelNameSuffix = 'Dto'
+    // The SSE stream is returned as Spring's SseEmitter instead of a generated model
+    schemaMappings = [SseEmitter: 'org.springframework.web.servlet.mvc.method.annotation.SseEmitter']
+    // Only the API layer and DTOs; skip the sample application, pom and docs
+    globalProperties = [apis: '', models: '', supportingFiles: 'ApiUtil.java']
+    configOptions = [
+            delegatePattern        : 'true',
+            useSpringBoot3         : 'true',
+            useTags                : 'true',
+            openApiNullable        : 'false',
+            documentationProvider  : 'none',
+            annotationLibrary      : 'none',
+            hideGenerationTimestamp: 'true',
+            sourceFolder           : 'src/main/java',
+    ]
+}
+
+tasks.register('syncOpenApiSources', Sync) {
+    group = 'openapi tools'
+    description = 'Copies the generated com.demo.sse.gen packages into src/main/java'
+    dependsOn tasks.named('openApiGenerate')
+    from openApiOutputDir.map { it.dir('src/main/java/com/demo/sse/gen') }
+    into layout.projectDirectory.dir('src/main/java/com/demo/sse/gen')
+}
+
+tasks.named('compileJava') {
+    dependsOn tasks.named('syncOpenApiSources')
 }
 
 tasks.named('test') {
